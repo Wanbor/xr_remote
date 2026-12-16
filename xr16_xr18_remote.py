@@ -808,11 +808,20 @@ def update_config(**values) -> bool:
     """
     data = load_config()
     data.update(values)
+    temporary = CONFIG_FILE.with_name(CONFIG_FILE.name + ".tmp")
     try:
-        with open(CONFIG_FILE, "w", encoding="utf-8") as handle:
+        with open(temporary, "w", encoding="utf-8") as handle:
             json.dump(data, handle, indent=2)
+            handle.write("\n")
+        # Atomic on the same filesystem: a crash or power loss during the
+        # write cannot leave a half-written configuration behind.
+        temporary.replace(CONFIG_FILE)
         return True
     except OSError:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
         return False
 
 
@@ -1168,12 +1177,18 @@ def _to_bool(value) -> bool:
     """
     if isinstance(value, bool):
         return value
-    return int(round(float(value))) != 0
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f"Non-finite OSC value: {value!r}")
+    return int(round(number)) != 0
 
 
 def _clamp01(value: float) -> float:
     """Clamp a fader value into the valid 0.0 ... 1.0 range."""
-    return max(0.0, min(1.0, float(value)))
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f"Non-finite OSC value: {value!r}")
+    return max(0.0, min(1.0, number))
 
 
 # ===========================================================================
@@ -1202,6 +1217,11 @@ class OscMixer:
         self._server: BlockingOSCUDPServer | None = None
         self._rx_thread: threading.Thread | None = None
         self._send_lock = threading.Lock()
+        # Meter batches arrive about every 50 ms and only the newest one
+        # is ever useful.  Keep it in a single slot instead of the event
+        # queue so a stalled GUI cannot accumulate stale batches.
+        self._latest_meters: list | None = None
+        self._meters_lock = threading.Lock()
 
     # -- lifecycle --------------------------------------------------------
 
@@ -1213,7 +1233,8 @@ class OscMixer:
         dispatcher = Dispatcher()
         # One single catch-all handler keeps the routing logic simple and
         # robust: parse_parameter() decides what to do with each address.
-        dispatcher.set_default_handler(self._handle_message)
+        dispatcher.set_default_handler(self._handle_message,
+                                       needs_reply_address=True)
 
         # Bind to every local interface; port 0 lets the OS pick a free
         # source port - the mixer does not care which one we use, it just
@@ -1245,6 +1266,7 @@ class OscMixer:
             return
         self._server = None
         self._target_ip = None
+        self.take_latest_meters()
         try:
             server.shutdown()          # waits until serve_forever() exits
         finally:
@@ -1292,6 +1314,14 @@ class OscMixer:
     def disconnect(self) -> None:
         """Forget the mixer address (late replies are simply ignored)."""
         self._target_ip = None
+        self.take_latest_meters()
+
+    def take_latest_meters(self) -> list | None:
+        """Return and clear the newest meter batch, if one arrived."""
+        with self._meters_lock:
+            values = self._latest_meters
+            self._latest_meters = None
+            return values
 
     def query_strips(self, strips) -> None:
         """Request the current fader/mute/solo/name of the given strips.
@@ -1405,12 +1435,17 @@ class OscMixer:
 
     # -- receiving --------------------------------------------------------
 
-    def _handle_message(self, address, *args) -> None:
+    def _handle_message(self, client_address, address, *args) -> None:
         """Dispatcher callback - runs in the OSC receive thread.
 
         It only validates the data and converts it into GUI events; the
         actual widget updates happen later in the Tk main thread.
+        Packets from any address other than the selected mixer are
+        ignored, so another device on the LAN cannot spoof mixer state.
         """
+        target = self._target_ip
+        if target is None or not client_address or client_address[0] != target:
+            return
         try:
             if address == "/xinfo":
                 # Reply: (ip, name, model, firmware) as OSC strings.
@@ -1423,7 +1458,8 @@ class OscMixer:
                 # distributes it to the individual strip meters.
                 values = parse_meter_blob(args[0]) if args else []
                 if values:
-                    self.events.put(("meters", values))
+                    with self._meters_lock:
+                        self._latest_meters = values
                 return
 
             if not args:
@@ -3537,6 +3573,15 @@ class MixerGUI:
                     break
                 try:
                     self._dispatch_event(event)
+                except Exception as exc:   # keep the GUI alive no matter what
+                    self._show_message(f"GUI update error: {exc}",
+                                       COL_RED_STATUS, 5.0)
+
+            # Meters bypass the queue: only the newest batch matters.
+            meter_values = self.mixer.take_latest_meters()
+            if meter_values:
+                try:
+                    self._update_meters(meter_values)
                 except Exception as exc:   # keep the GUI alive no matter what
                     self._show_message(f"GUI update error: {exc}",
                                        COL_RED_STATUS, 5.0)
