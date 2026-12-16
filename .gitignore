@@ -1,0 +1,6 @@
+__pycache__/
+*.py[cod]
+xr_remote.log
+xr_remote.log.*
+xr_remote_config.json
+xr_remote_config.json.tmp
